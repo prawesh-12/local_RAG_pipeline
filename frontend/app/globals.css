@@ -1,0 +1,146 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+    :root {
+        --background: 240 50% 4%;
+        --foreground: 0 0% 100%;
+        --card: 0 0% 100%;
+        --card-foreground: 0 0% 100%;
+        --popover: 240 28% 10%;
+        --popover-foreground: 0 0% 100%;
+        --primary: 253 96% 67%;
+        --primary-foreground: 0 0% 100%;
+        --secondary: 218 91% 64%;
+        --secondary-foreground: 0 0% 100%;
+        --muted: 0 0% 100%;
+        --muted-foreground: 0 0% 55%;
+        --accent: 253 96% 67%;
+        --accent-foreground: 0 0% 100%;
+        --destructive: 0 76% 58%;
+        --destructive-foreground: 0 0% 100%;
+        --border: 0 0% 100%;
+        --input: 0 0% 100%;
+        --ring: 253 96% 67%;
+        --chart-1: 253 96% 67%;
+        --chart-2: 218 91% 64%;
+        --chart-3: 271 81% 56%;
+        --chart-4: 188 94% 43%;
+        --chart-5: 43 96% 56%;
+        --radius: 0.75rem;
+    }
+
+    * {
+        @apply border-border;
+    }
+
+    html,
+    body {
+        height: 100%;
+    }
+
+    body {
+        @apply bg-background text-foreground antialiased;
+        min-height: 100vh;
+        position: relative;
+        overflow: hidden;
+        font-family:
+            var(--font-inter),
+            ui-sans-serif,
+            system-ui,
+            -apple-system,
+            sans-serif;
+    }
+
+    ::-webkit-scrollbar {
+        width: 5px;
+        height: 5px;
+    }
+
+    ::-webkit-scrollbar-track {
+        background: transparent;
+    }
+
+    ::-webkit-scrollbar-thumb {
+        background: rgba(124, 92, 252, 0.48);
+        border-radius: 999px;
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+        background: rgba(124, 92, 252, 0.72);
+    }
+}
+
+@layer utilities {
+    .glass {
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 16px;
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+    }
+
+    .btn-gradient {
+        background-image: linear-gradient(135deg, #7c5cfc 0%, #4f8ef7 100%);
+        color: #ffffff;
+        box-shadow: 0 8px 28px rgba(124, 92, 252, 0.34);
+        transition:
+            transform 150ms ease,
+            box-shadow 150ms ease,
+            filter 150ms ease;
+    }
+
+    .btn-gradient:hover {
+        transform: scale(0.97);
+        filter: brightness(1.05);
+        box-shadow: 0 14px 34px rgba(124, 92, 252, 0.5);
+    }
+
+    .connector-dashed {
+        stroke-dasharray: 8 8;
+        animation: connector-flow 1.2s linear infinite;
+    }
+
+    .flow-pulse {
+        animation: flow-pulse 1.6s ease-in-out infinite;
+    }
+
+    .typing-cursor::after {
+        content: "";
+        @apply ml-1 inline-block h-4 w-1.5 rounded-sm bg-primary align-middle;
+        animation: caret-blink 1s step-end infinite;
+    }
+}
+
+@keyframes connector-flow {
+    from {
+        stroke-dashoffset: 0;
+    }
+    to {
+        stroke-dashoffset: -64;
+    }
+}
+
+@keyframes flow-pulse {
+    0%,
+    100% {
+        transform: scale(1);
+        opacity: 0.86;
+    }
+    50% {
+        transform: scale(1.08);
+        opacity: 1;
+    }
+}
+
+@keyframes caret-blink {
+    0%,
+    45% {
+        opacity: 1;
+    }
+    46%,
+    100% {
+        opacity: 0;
+    }
+}

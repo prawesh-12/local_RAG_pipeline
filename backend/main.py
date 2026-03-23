@@ -1,6 +1,7 @@
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
@@ -21,9 +22,11 @@ from backend.database import (
     get_session_factory,
     utc_now,
 )
-from backend.pipeline.chain import build_chain
 from backend.pipeline.chunker import chunk_documents
 from backend.pipeline.loader import load_documents
+from backend.pipeline.llm import get_ollama_client, resolve_ollama_model
+from backend.pipeline.prompt import get_prompt_template
+from backend.pipeline.retriever import get_retriever
 from backend.pipeline.vectorstore import ingest_chunks
 
 
@@ -74,8 +77,20 @@ def get_db_session():
         db.close()
 
 
-def serialize_session(session: SessionRecord) -> dict:
+def default_document_counts() -> dict[str, int]:
     return {
+        "total": 0,
+        "processing": 0,
+        "ready": 0,
+        "failed": 0,
+    }
+
+
+def serialize_session(
+    session: SessionRecord,
+    document_counts: dict[str, int] | None = None,
+) -> dict:
+    serialized = {
         "id": session.id,
         "user_id": session.user_id,
         "title": session.title,
@@ -83,6 +98,10 @@ def serialize_session(session: SessionRecord) -> dict:
         "status": session.status,
         "created_at": session.created_at.isoformat(),
     }
+    if document_counts is not None:
+        serialized["document_counts"] = document_counts
+        serialized["can_chat"] = document_counts["ready"] > 0
+    return serialized
 
 
 def serialize_document(document: DocumentRecord) -> dict:
@@ -148,6 +167,87 @@ def extract_source_names(source_documents: list) -> list[str]:
     return source_names
 
 
+def serialize_document_counts(documents: list[DocumentRecord]) -> dict[str, int]:
+    counts = default_document_counts()
+    counts["total"] = len(documents)
+
+    for document in documents:
+        if document.status == "processing":
+            counts["processing"] += 1
+        elif document.status == "ready":
+            counts["ready"] += 1
+        elif document.status == "failed":
+            counts["failed"] += 1
+
+    return counts
+
+
+def get_document_counts_by_session(
+    db: Session,
+    session_ids: list[str],
+) -> dict[str, dict[str, int]]:
+    counts_by_session: dict[str, dict[str, int]] = {
+        session_id: default_document_counts() for session_id in session_ids
+    }
+    if not session_ids:
+        return counts_by_session
+
+    documents = db.scalars(
+        select(DocumentRecord).where(DocumentRecord.session_id.in_(session_ids))
+    ).all()
+
+    for document in documents:
+        counts = counts_by_session.setdefault(document.session_id, default_document_counts())
+        counts["total"] += 1
+        if document.status == "processing":
+            counts["processing"] += 1
+        elif document.status == "ready":
+            counts["ready"] += 1
+        elif document.status == "failed":
+            counts["failed"] += 1
+
+    return counts_by_session
+
+
+def format_chat_history(messages: list[Message]) -> str:
+    if not messages:
+        return ""
+
+    lines: list[str] = []
+    for message in messages:
+        speaker = "User" if message.role == "human" else "Assistant"
+        lines.append(f"{speaker}: {message.content}")
+    return "\n".join(lines)
+
+
+def format_context(source_documents: list[Any]) -> str:
+    if not source_documents:
+        return "No relevant document context was retrieved."
+
+    sections: list[str] = []
+    for document in source_documents:
+        metadata = getattr(document, "metadata", {}) or {}
+        file_name = metadata.get("file_name") or metadata.get("source") or "Unknown document"
+        sections.append(f"Document: {file_name}\n{document.page_content}")
+    return "\n\n".join(sections)
+
+
+def extract_stream_token(chunk: Any) -> str:
+    if isinstance(chunk, dict):
+        return str(chunk.get("response", ""))
+    return str(getattr(chunk, "response", ""))
+
+
+def format_chat_error(exc: Exception) -> str:
+    error_message = str(exc)
+    lowered = error_message.lower()
+    if "localhost:11434" in lowered or "connection refused" in lowered:
+        return "AI model is not running — start Ollama and try again."
+    if "not found" in lowered and "model" in lowered:
+        return "Configured Ollama model is not available. Pull the model in Ollama or update OLLAMA_MODEL."
+    return f"Failed to generate answer: {error_message}"
+
+
 def sse_payload(data) -> str:
     if isinstance(data, str):
         return f"data: {data}\n\n"
@@ -211,7 +311,7 @@ def create_session(
     db.add(session)
     db.commit()
     db.refresh(session)
-    return serialize_session(session)
+    return serialize_session(session, default_document_counts())
 
 
 @app.get("/sessions")
@@ -224,7 +324,11 @@ def list_sessions(
         .where(SessionRecord.user_id == current_user["user_id"])
         .order_by(SessionRecord.created_at.desc())
     ).all()
-    return [serialize_session(session) for session in sessions]
+    counts_by_session = get_document_counts_by_session(db, [session.id for session in sessions])
+    return [
+        serialize_session(session, counts_by_session.get(session.id, default_document_counts()))
+        for session in sessions
+    ]
 
 
 @app.get("/sessions/{session_id}")
@@ -240,7 +344,7 @@ def get_session(
         .order_by(DocumentRecord.uploaded_at.asc())
     ).all()
     return {
-        **serialize_session(session),
+        **serialize_session(session, serialize_document_counts(documents)),
         "documents": [serialize_document(document) for document in documents],
     }
 
@@ -337,24 +441,50 @@ def stream_chat(
     if ready_document is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No ready documents found for this session.")
 
+    previous_messages = db.scalars(
+        select(Message)
+        .where(Message.session_id == session.id)
+        .order_by(Message.created_at.asc())
+    ).all()
+
     try:
-        chain = build_chain(session.id)
-        result = chain.invoke({"question": payload.question})
+        source_documents = get_retriever(session.id).invoke(payload.question)
+        prompt = get_prompt_template().format(
+            context=format_context(source_documents),
+            chat_history=format_chat_history(previous_messages),
+            question=payload.question,
+        )
+        selected_model = resolve_ollama_model(get_settings().ollama_model)
+        stream = get_ollama_client().generate(
+            model=selected_model,
+            prompt=prompt,
+            stream=True,
+            options={"temperature": 0.3},
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate answer: {exc}",
+            detail=format_chat_error(exc),
         ) from exc
 
-    answer = result.get("answer", "")
-    source_documents = result.get("source_documents", [])
     source_names = extract_source_names(source_documents)
 
-    persist_chat_messages(db, session.id, payload.question, answer)
+    async def event_stream():
+        answer_parts: list[str] = []
+        try:
+            for chunk in stream:
+                token = extract_stream_token(chunk)
+                if not token:
+                    continue
+                answer_parts.append(token)
+                yield sse_payload({"token": token})
+        except Exception as exc:
+            yield sse_payload({"error": format_chat_error(exc)})
+            yield sse_payload("[DONE]")
+            return
 
-    def event_stream():
-        for token in answer.split():
-            yield sse_payload({"token": f"{token} "})
+        answer = "".join(answer_parts).strip()
+        persist_chat_messages(db, session.id, payload.question, answer)
         yield sse_payload({"sources": source_names})
         yield sse_payload("[DONE]")
 
