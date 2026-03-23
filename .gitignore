@@ -8,6 +8,16 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local secrets
+.env
+backend/.env
+backend/findai.db
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/chroma_db/*
+!backend/chroma_db/.gitkeep
+
 README.md
 
 /sample_files
