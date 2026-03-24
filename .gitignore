@@ -21,8 +21,6 @@ backend/uploads/*
 backend/chroma_db/*
 !backend/chroma_db/.gitkeep
 
-README.md
-
 /sample_files
 
 /extras
