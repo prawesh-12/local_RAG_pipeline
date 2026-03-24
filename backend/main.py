@@ -4,17 +4,18 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from backend.auth import create_token, get_current_user, hash_password, verify_password
 from backend.config import get_settings
 from backend.database import (
     DocumentRecord,
+    ChunkRecord,
     Message,
     Session as SessionRecord,
     User,
@@ -117,6 +118,18 @@ def serialize_document(document: DocumentRecord) -> dict:
     }
 
 
+def serialize_chunk(chunk: ChunkRecord) -> dict:
+    return {
+        "id": chunk.id,
+        "session_id": chunk.session_id,
+        "file_id": chunk.file_id,
+        "chunk_index": chunk.chunk_index,
+        "content": chunk.content,
+        "token_count": chunk.token_count,
+        "created_at": chunk.created_at.isoformat(),
+    }
+
+
 def serialize_message(message: Message) -> dict:
     return {
         "id": message.id,
@@ -128,6 +141,8 @@ def serialize_message(message: Message) -> dict:
 
 
 def get_owned_session_or_404(db: Session, session_id: str, user_id: str) -> SessionRecord:
+    if not session_id or not session_id.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Session ID is required.")
     session = db.scalar(
         select(SessionRecord).where(
             SessionRecord.id == session_id,
@@ -172,9 +187,9 @@ def serialize_document_counts(documents: list[DocumentRecord]) -> dict[str, int]
     counts["total"] = len(documents)
 
     for document in documents:
-        if document.status == "processing":
+        if document.status in {"processing", "queued", "uploaded", "chunking", "chunked"}:
             counts["processing"] += 1
-        elif document.status == "ready":
+        elif document.status in {"ready", "indexed"}:
             counts["ready"] += 1
         elif document.status == "failed":
             counts["failed"] += 1
@@ -199,9 +214,9 @@ def get_document_counts_by_session(
     for document in documents:
         counts = counts_by_session.setdefault(document.session_id, default_document_counts())
         counts["total"] += 1
-        if document.status == "processing":
+        if document.status in {"processing", "queued", "uploaded", "chunking", "chunked"}:
             counts["processing"] += 1
-        elif document.status == "ready":
+        elif document.status in {"ready", "indexed"}:
             counts["ready"] += 1
         elif document.status == "failed":
             counts["failed"] += 1
@@ -252,6 +267,34 @@ def sse_payload(data) -> str:
     if isinstance(data, str):
         return f"data: {data}\n\n"
     return f"data: {json.dumps(data)}\n\n"
+
+
+def estimate_token_count(text: str) -> int:
+    return max(1, len(text.split()))
+
+
+def persist_file_chunks(
+    db: Session,
+    *,
+    session_id: str,
+    file_id: str,
+    chunks: list[Any],
+) -> None:
+    db.execute(delete(ChunkRecord).where(ChunkRecord.file_id == file_id))
+
+    for index, chunk in enumerate(chunks, start=1):
+        content = getattr(chunk, "page_content", "") or ""
+        db.add(
+            ChunkRecord(
+                session_id=session_id,
+                file_id=file_id,
+                chunk_index=index,
+                content=content,
+                token_count=estimate_token_count(content),
+            )
+        )
+
+    db.commit()
 
 
 @app.get("/check_backend")
@@ -353,9 +396,13 @@ def get_session(
 def upload_document(
     session_id: str,
     file: UploadFile = File(...),
+    session_id_field: str | None = Form(default=None, alias="session_id"),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db_session),
 ) -> dict:
+    if session_id_field and session_id_field != session_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Session ID mismatch.")
+
     session = get_owned_session_or_404(db, session_id, current_user["user_id"])
 
     original_name = Path(file.filename or "upload.pdf").name
@@ -371,7 +418,7 @@ def upload_document(
         session_id=session.id,
         file_name=original_name,
         file_path=str(file_path),
-        status="processing",
+        status="uploaded",
     )
     db.add(document)
     db.commit()
@@ -381,15 +428,31 @@ def upload_document(
         file_bytes = file.file.read()
         file_path.write_bytes(file_bytes)
 
+        document.status = "chunking"
+        db.commit()
+        db.refresh(document)
+
         loaded_documents = load_documents(
             file_path,
             session_id=session.id,
             document_id=document.id,
         )
-        chunks = chunk_documents(loaded_documents)
+        chunks = chunk_documents(loaded_documents, chunk_size=700, chunk_overlap=120)
+        persist_file_chunks(
+            db,
+            session_id=session.id,
+            file_id=document.id,
+            chunks=chunks,
+        )
+
+        document.status = "chunked"
+        document.chunk_count = len(chunks)
+        db.commit()
+        db.refresh(document)
+
         ingest_chunks(chunks, session.id)
 
-        document.status = "ready"
+        document.status = "indexed"
         document.chunk_count = len(chunks)
         document.processed_at = utc_now()
         db.commit()
@@ -423,6 +486,103 @@ def list_documents(
     return [serialize_document(document) for document in documents]
 
 
+@app.get("/api/sessions/{session_id}/files")
+def list_session_files(
+    session_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db_session),
+) -> list[dict]:
+    if not session_id or not session_id.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Session ID is required.")
+
+    session = get_owned_session_or_404(db, session_id, current_user["user_id"])
+    documents = db.scalars(
+        select(DocumentRecord)
+        .where(DocumentRecord.session_id == session.id)
+        .order_by(DocumentRecord.uploaded_at.asc())
+    ).all()
+    return [serialize_document(document) for document in documents]
+
+
+@app.get("/api/sessions/{session_id}/files/{file_id}/chunks")
+def list_file_chunks(
+    session_id: str,
+    file_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db_session),
+) -> list[dict]:
+    if not session_id or not session_id.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Session ID is required.")
+
+    session = get_owned_session_or_404(db, session_id, current_user["user_id"])
+    document = db.scalar(
+        select(DocumentRecord).where(
+            DocumentRecord.id == file_id,
+            DocumentRecord.session_id == session.id,
+        )
+    )
+    if document is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found in this session.")
+
+    chunks = db.scalars(
+        select(ChunkRecord)
+        .where(
+            ChunkRecord.session_id == session.id,
+            ChunkRecord.file_id == document.id,
+        )
+        .order_by(ChunkRecord.chunk_index.asc())
+    ).all()
+    return [serialize_chunk(chunk) for chunk in chunks]
+
+
+@app.get("/api/sessions/{session_id}/chunks")
+def list_session_chunks_grouped(
+    session_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db_session),
+) -> list[dict]:
+    if not session_id or not session_id.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Session ID is required.")
+
+    session = get_owned_session_or_404(db, session_id, current_user["user_id"])
+    documents = db.scalars(
+        select(DocumentRecord)
+        .where(DocumentRecord.session_id == session.id)
+        .order_by(DocumentRecord.uploaded_at.asc())
+    ).all()
+    if not documents:
+        return []
+
+    chunks = db.scalars(
+        select(ChunkRecord)
+        .where(ChunkRecord.session_id == session.id)
+        .order_by(ChunkRecord.file_id.asc(), ChunkRecord.chunk_index.asc())
+    ).all()
+
+    chunks_by_file: dict[str, list[dict]] = {}
+    for chunk in chunks:
+        preview = (chunk.content or "").strip().replace("\n", " ")
+        chunks_by_file.setdefault(chunk.file_id, []).append(
+            {
+                "chunkIndex": chunk.chunk_index,
+                "tokenCount": chunk.token_count,
+                "preview": f"{preview[:60]}{'…' if len(preview) > 60 else ''}",
+            }
+        )
+
+    grouped: list[dict] = []
+    for document in documents:
+        grouped.append(
+            {
+                "fileId": document.id,
+                "fileName": document.file_name,
+                "chunks": chunks_by_file.get(document.id, []),
+            }
+        )
+
+    return grouped
+
+
 @app.post("/sessions/{session_id}/chat/stream")
 def stream_chat(
     session_id: str,
@@ -435,7 +595,7 @@ def stream_chat(
     ready_document = db.scalar(
         select(DocumentRecord).where(
             DocumentRecord.session_id == session.id,
-            DocumentRecord.status == "ready",
+            DocumentRecord.status.in_(["ready", "indexed"]),
         )
     )
     if ready_document is None:

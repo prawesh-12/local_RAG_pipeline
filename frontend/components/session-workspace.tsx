@@ -1,13 +1,13 @@
 "use client";
 
 import type { FormEvent } from "react";
-import { useCallback, useEffect, useState } from "react";
-import { motion } from "framer-motion";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import { ArrowUp, FileText, Loader2, WifiOff } from "lucide-react";
 
 import { useChat } from "@/hooks/use-chat";
 import { api } from "@/lib/api";
-import type { ChatMessage, DocumentRecord, SessionDetail } from "@/lib/types";
+import type { ChatMessage, DocumentRecord, SessionDetail, SessionSummary } from "@/lib/types";
 import { useChatStore } from "@/store/use-chat-store";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -19,6 +19,22 @@ import { extractErrorMessage } from "@/lib/errors";
 
 type SessionWorkspaceProps = {
   sessionId: string;
+};
+
+type ChunkRecord = {
+  id: string;
+  session_id: string;
+  file_id: string;
+  chunk_index: number;
+  content: string;
+  token_count: number;
+  created_at: string;
+};
+
+type ConnectorPath = {
+  id: string;
+  d: string;
+  dimmed: boolean;
 };
 
 function buildLatestTurn(messages: ChatMessage[]) {
@@ -37,6 +53,15 @@ export function SessionWorkspace({ sessionId }: SessionWorkspaceProps) {
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [chunksByFile, setChunksByFile] = useState<Record<string, ChunkRecord[]>>({});
+  const [chunkLoadingByFile, setChunkLoadingByFile] = useState<Record<string, boolean>>({});
+  const [expandedFiles, setExpandedFiles] = useState<Record<string, boolean>>({});
+  const [connectorPaths, setConnectorPaths] = useState<ConnectorPath[]>([]);
+  const [diagramHeight, setDiagramHeight] = useState(0);
+
+  const diagramRef = useRef<HTMLDivElement | null>(null);
+  const fileRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const chunkRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const currentQuestion = useChatStore((state) => state.currentQuestion);
   const streamedAnswer = useChatStore((state) => state.streamedAnswer);
@@ -46,12 +71,20 @@ export function SessionWorkspace({ sessionId }: SessionWorkspaceProps) {
   const resetChat = useChatStore((state) => state.reset);
 
   const fetchWorkspace = useCallback(async () => {
+    setLoading(true);
     try {
-      const [sessionResponse, historyResponse] = await Promise.all([
-        api.get<SessionDetail>(`/sessions/${sessionId}`),
+      const [sessionResponse, filesResponse, historyResponse] = await Promise.all([
+        api.get<SessionSummary>(`/sessions/${sessionId}`),
+        api.get<DocumentRecord[]>(`/api/sessions/${sessionId}/files`),
         api.get<ChatMessage[]>(`/sessions/${sessionId}/chat/history`),
       ]);
-      setSession(sessionResponse.data);
+
+      const sessionDetail: SessionDetail = {
+        ...sessionResponse.data,
+        documents: filesResponse.data,
+      };
+
+      setSession(sessionDetail);
       setHistory(historyResponse.data);
       setError(null);
     } catch (loadError) {
@@ -65,39 +98,221 @@ export function SessionWorkspace({ sessionId }: SessionWorkspaceProps) {
     onComplete: fetchWorkspace,
   });
 
+  const fileSignature = useMemo(() => {
+    if (!session) {
+      return "";
+    }
+
+    return session.documents.map((document) => `${document.id}:${document.status}:${document.chunk_count ?? 0}`).join("|");
+  }, [session]);
+
   useEffect(() => {
+    setSession(null);
+    setHistory([]);
+    setChunksByFile({});
+    setChunkLoadingByFile({});
+    setExpandedFiles({});
+    setConnectorPaths([]);
+    setError(null);
+    setLoading(true);
     resetChat();
     void fetchWorkspace();
     return () => resetChat();
   }, [fetchWorkspace, resetChat, sessionId]);
 
   useEffect(() => {
-    if (!session?.documents.some((document) => document.status === "processing")) {
+    if (
+      !session?.documents.some((document) =>
+        ["uploaded", "chunking", "chunked", "processing", "queued"].includes(document.status)
+      )
+    ) {
       return;
     }
 
     const interval = window.setInterval(() => {
       void fetchWorkspace();
-    }, 5000);
+    }, 3000);
 
     return () => window.clearInterval(interval);
   }, [fetchWorkspace, session]);
 
+  useEffect(() => {
+    if (!session) {
+      return;
+    }
+
+    const files = session.documents;
+    if (!files.length) {
+      setChunksByFile({});
+      setChunkLoadingByFile({});
+      return;
+    }
+
+    let isActive = true;
+
+    const initialLoading = files.reduce<Record<string, boolean>>((acc, file) => {
+      acc[file.id] = true;
+      return acc;
+    }, {});
+    setChunkLoadingByFile(initialLoading);
+
+    void Promise.all(
+      files.map(async (file) => {
+        try {
+          const response = await api.get<ChunkRecord[]>(`/api/sessions/${sessionId}/files/${file.id}/chunks`);
+          return { fileId: file.id, chunks: response.data };
+        } catch {
+          return { fileId: file.id, chunks: [] as ChunkRecord[] };
+        }
+      })
+    ).then((results) => {
+      if (!isActive) {
+        return;
+      }
+
+      const nextChunksByFile = results.reduce<Record<string, ChunkRecord[]>>((acc, result) => {
+        acc[result.fileId] = result.chunks;
+        return acc;
+      }, {});
+      setChunksByFile(nextChunksByFile);
+
+      const nextLoadingByFile = results.reduce<Record<string, boolean>>((acc, result) => {
+        acc[result.fileId] = false;
+        return acc;
+      }, {});
+      setChunkLoadingByFile(nextLoadingByFile);
+    });
+
+    return () => {
+      isActive = false;
+    };
+  }, [fileSignature, session, sessionId]);
+
+  useEffect(() => {
+    const diagram = diagramRef.current;
+    if (!diagram || !session) {
+      setConnectorPaths([]);
+      return;
+    }
+
+    const computePaths = () => {
+      const root = diagramRef.current;
+      if (!root || !session) {
+        setConnectorPaths([]);
+        return;
+      }
+
+      const rootRect = root.getBoundingClientRect();
+      const nextPaths: ConnectorPath[] = [];
+
+      session.documents.forEach((document) => {
+        const sourceNode = fileRefs.current[document.id];
+        if (!sourceNode) {
+          return;
+        }
+
+        const sourceRect = sourceNode.getBoundingClientRect();
+        const sourceX = sourceRect.right - rootRect.left;
+        const sourceY = sourceRect.top + sourceRect.height / 2 - rootRect.top;
+
+        const chunkRows = chunksByFile[document.id] ?? [];
+        const isExpanded = Boolean(expandedFiles[document.id]);
+        const isLoading = Boolean(chunkLoadingByFile[document.id]);
+        const showSkeleton = ["uploaded", "chunking", "processing", "queued"].includes(document.status) || (isLoading && chunkRows.length === 0);
+
+        const targetKeys = showSkeleton
+          ? ["skeleton-0", "skeleton-1", "skeleton-2"].map((key) => `${document.id}:${key}`)
+          : (isExpanded ? chunkRows : chunkRows.slice(0, 3)).map((chunk) => `${document.id}:chunk:${chunk.id}`);
+
+        const visibleTargetKeys = targetKeys.filter((key) => chunkRefs.current[key]);
+
+        visibleTargetKeys.forEach((key, index) => {
+          const targetNode = chunkRefs.current[key];
+          if (!targetNode) {
+            return;
+          }
+
+          const targetRect = targetNode.getBoundingClientRect();
+          const targetX = targetRect.left - rootRect.left;
+          const targetY = targetRect.top + targetRect.height / 2 - rootRect.top;
+          const dx = Math.max(80, targetX - sourceX);
+          const spread = (index - (visibleTargetKeys.length - 1) / 2) * 16;
+
+          const control1X = sourceX + dx * 0.4;
+          const control2X = targetX - dx * 0.4;
+          const control1Y = sourceY + spread;
+          const control2Y = targetY - spread;
+
+          nextPaths.push({
+            id: `${document.id}-${key}`,
+            d: `M ${sourceX} ${sourceY} C ${control1X} ${control1Y}, ${control2X} ${control2Y}, ${targetX} ${targetY}`,
+            dimmed: showSkeleton,
+          });
+        });
+      });
+
+      setDiagramHeight(root.scrollHeight);
+      setConnectorPaths(nextPaths);
+    };
+
+    const animationFrame = window.requestAnimationFrame(computePaths);
+    const observer = new ResizeObserver(() => computePaths());
+    observer.observe(diagram);
+    window.addEventListener("resize", computePaths);
+
+    return () => {
+      window.cancelAnimationFrame(animationFrame);
+      observer.disconnect();
+      window.removeEventListener("resize", computePaths);
+    };
+  }, [chunksByFile, chunkLoadingByFile, expandedFiles, fileSignature, session]);
+
   const latestTurn = buildLatestTurn(history);
   const displayedQuestion = currentQuestion || latestTurn.question;
   const displayedAnswer = streamedAnswer || latestTurn.answer;
-  const canAsk = Boolean(session?.documents.some((document) => document.status === "ready"));
+  const canAsk = Boolean(session?.documents.some((document) => ["ready", "indexed"].includes(document.status)));
 
-  const FILE_START_Y = 28;
-  const FILE_ROW_GAP = 56;
-  const FILE_HEIGHT = 44;
-  const CHUNK_HEIGHT = 16;
-  const CHUNK_OFFSETS = [-6, 14, 34];
-  const CONNECTOR_START_X = 480;
-  const CONNECTOR_END_X = 660;
-  const CONNECTOR_CONTROL_X = 560;
   const panelDocuments = session?.documents ?? [];
-  const panelHeight = Math.max(320, FILE_START_Y + Math.max(panelDocuments.length, 1) * FILE_ROW_GAP + 32);
+
+  function renderStatus(document: DocumentRecord) {
+    if (document.status === "uploaded" || document.status === "processing" || document.status === "queued") {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[11px] text-white/50">
+          <span className="h-1.5 w-1.5 rounded-full bg-amber-300" />
+          Processing...
+        </span>
+      );
+    }
+
+    if (document.status === "chunking") {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[11px] text-white/50">
+          <Loader2 className="h-3 w-3 animate-spin text-primary" />
+          Chunking...
+        </span>
+      );
+    }
+
+    if (document.status === "chunked") {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[11px] text-white/50">
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" />
+          Chunked
+        </span>
+      );
+    }
+
+    if (document.status === "indexed" || document.status === "ready") {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[11px] text-white/50">
+          <span className="h-1.5 w-1.5 rounded-full bg-primary" />
+          Ready
+        </span>
+      );
+    }
+
+    return null;
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -145,42 +360,122 @@ export function SessionWorkspace({ sessionId }: SessionWorkspaceProps) {
               <p className="absolute right-4 top-4 text-[11px] uppercase tracking-[0.2em] text-white/45">Chunked Files</p>
 
               <ScrollArea className="h-[65%] pr-2">
-                <div className="relative" style={{ height: `${panelHeight}px` }}>
+                <div ref={diagramRef} className="relative space-y-5 pb-3 pr-2" style={{ minHeight: "280px" }}>
                   {panelDocuments.length === 0 ? (
                     <p className="px-2 pt-2 text-sm text-white/55">No documents uploaded yet.</p>
                   ) : null}
 
-                  {panelDocuments.map((document, index) => {
-                    const fileTop = FILE_START_Y + index * FILE_ROW_GAP;
+                  {panelDocuments.map((document) => {
+                    const allChunks = chunksByFile[document.id] ?? [];
+                    const isExpanded = Boolean(expandedFiles[document.id]);
+                    const extraCount = Math.max(0, allChunks.length - 3);
+                    const visibleChunks = allChunks.slice(0, 3);
+                    const hiddenChunks = allChunks.slice(3);
+                    const isChunkLoading = Boolean(chunkLoadingByFile[document.id]);
+                    const showSkeleton =
+                      ["uploaded", "chunking", "processing", "queued"].includes(document.status) ||
+                      (isChunkLoading && allChunks.length === 0);
 
                     return (
-                      <div
-                        key={document.id}
-                        className="glass absolute left-[4%] flex h-11 w-[44%] items-center gap-2 rounded-full px-3"
-                        style={{ top: `${fileTop}px` }}
-                      >
-                        <FileText className="h-4 w-4 shrink-0 text-primary" />
-                        <span className="truncate text-sm text-white">{document.file_name}</span>
+                      <div key={document.id} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] items-start gap-4">
+                        <div
+                          ref={(element) => {
+                            fileRefs.current[document.id] = element;
+                          }}
+                          className="glass flex min-h-12 items-center justify-between gap-2 rounded-full px-3"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <FileText className="h-4 w-4 shrink-0 text-primary" />
+                            <span className="truncate text-sm text-white">{document.file_name}</span>
+                          </div>
+                          {renderStatus(document)}
+                        </div>
+
+                        <div className="space-y-2">
+                          {showSkeleton ? (
+                            Array.from({ length: 3 }).map((_, index) => (
+                              <div
+                                key={`${document.id}-skeleton-${index}`}
+                                ref={(element) => {
+                                  chunkRefs.current[`${document.id}:skeleton-${index}`] = element;
+                                }}
+                              >
+                                <Skeleton className="h-[52px] w-full rounded-lg bg-white/10" />
+                              </div>
+                            ))
+                          ) : (
+                            <>
+                              {visibleChunks.map((chunk) => (
+                                <div
+                                  key={chunk.id}
+                                  ref={(element) => {
+                                    chunkRefs.current[`${document.id}:chunk:${chunk.id}`] = element;
+                                  }}
+                                  className="rounded-lg border border-primary/20 bg-[rgba(255,255,255,0.07)] p-2"
+                                >
+                                  <div className="flex items-center justify-between gap-2 text-[10px] text-white/55">
+                                    <span>#{chunk.chunk_index}</span>
+                                    <span>{chunk.token_count} tokens</span>
+                                  </div>
+                                  <p className="mt-1 line-clamp-1 text-xs text-white/75">
+                                    {chunk.content.slice(0, 60)}
+                                    {chunk.content.length > 60 ? "…" : ""}
+                                  </p>
+                                </div>
+                              ))}
+
+                              <AnimatePresence initial={false}>
+                                {isExpanded
+                                  ? hiddenChunks.map((chunk) => (
+                                    <motion.div
+                                      key={chunk.id}
+                                      initial={{ opacity: 0, y: -4, height: 0 }}
+                                      animate={{ opacity: 1, y: 0, height: "auto" }}
+                                      exit={{ opacity: 0, y: -4, height: 0 }}
+                                      transition={{ duration: 0.18, ease: "easeOut" }}
+                                      ref={(element) => {
+                                        chunkRefs.current[`${document.id}:chunk:${chunk.id}`] = element;
+                                      }}
+                                      className="rounded-lg border border-primary/20 bg-[rgba(255,255,255,0.07)] p-2"
+                                    >
+                                      <div className="flex items-center justify-between gap-2 text-[10px] text-white/55">
+                                        <span>#{chunk.chunk_index}</span>
+                                        <span>{chunk.token_count} tokens</span>
+                                      </div>
+                                      <p className="mt-1 line-clamp-1 text-xs text-white/75">
+                                        {chunk.content.slice(0, 60)}
+                                        {chunk.content.length > 60 ? "…" : ""}
+                                      </p>
+                                    </motion.div>
+                                  ))
+                                  : null}
+                              </AnimatePresence>
+
+                              {extraCount > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedFiles((current) => ({
+                                      ...current,
+                                      [document.id]: !current[document.id],
+                                    }))
+                                  }
+                                  className="glass inline-flex h-8 items-center rounded-full px-3 text-xs text-white/70"
+                                >
+                                  {isExpanded ? "Show less" : `+${extraCount} more chunks`}
+                                </button>
+                              ) : null}
+                            </>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
 
-                  {panelDocuments.flatMap((document, index) => {
-                    const fileTop = FILE_START_Y + index * FILE_ROW_GAP;
-
-                    return CHUNK_OFFSETS.map((offset, chunkIndex) => (
-                      <div
-                        key={`${document.id}-chunk-${chunkIndex}`}
-                        className="absolute left-[66%] h-4 w-[24%] rounded-lg border border-white/15 bg-white/[0.08]"
-                        style={{ top: `${fileTop + offset}px` }}
-                      />
-                    ));
-                  })}
-
-                  {panelDocuments.length > 0 ? (
+                  {panelDocuments.length > 0 && diagramHeight > 0 ? (
                     <svg
                       className="pointer-events-none absolute inset-0 h-full w-full"
-                      viewBox={`0 0 1000 ${panelHeight}`}
+                      viewBox={`0 0 1000 ${diagramHeight}`}
                       fill="none"
                       preserveAspectRatio="none"
                     >
@@ -189,26 +484,16 @@ export function SessionWorkspace({ sessionId }: SessionWorkspaceProps) {
                           <path d="M0,0 L8,4 L0,8 z" fill="rgba(124,92,252,0.82)" />
                         </marker>
                       </defs>
-                      {panelDocuments.flatMap((document, index) => {
-                        const fileTop = FILE_START_Y + index * FILE_ROW_GAP;
-                        const fileCenterY = fileTop + FILE_HEIGHT / 2;
-
-                        return CHUNK_OFFSETS.map((offset, chunkIndex) => {
-                          const chunkCenterY = fileTop + offset + CHUNK_HEIGHT / 2;
-                          const controlY = fileCenterY + (chunkIndex - 1) * 24;
-
-                          return (
-                            <path
-                              key={`${document.id}-connector-${chunkIndex}`}
-                              d={`M ${CONNECTOR_START_X} ${fileCenterY} Q ${CONNECTOR_CONTROL_X} ${controlY}, ${CONNECTOR_END_X} ${chunkCenterY}`}
-                              className="connector-dashed"
-                              stroke="rgba(124,92,252,0.72)"
-                              strokeWidth="1.9"
-                              markerEnd="url(#chunk-arrow)"
-                            />
-                          );
-                        });
-                      })}
+                      {connectorPaths.map((path) => (
+                        <path
+                          key={path.id}
+                          d={path.d}
+                          className="connector-dashed"
+                          stroke={path.dimmed ? "rgba(124,92,252,0.30)" : "rgba(124,92,252,0.72)"}
+                          strokeWidth="1.9"
+                          markerEnd="url(#chunk-arrow)"
+                        />
+                      ))}
                     </svg>
                   ) : null}
                 </div>

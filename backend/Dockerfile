@@ -1,17 +1,21 @@
+FROM ghcr.io/astral-sh/uv:0.7.22 AS uv
+
 FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/app/.venv
 
 WORKDIR /app
 
-COPY pyproject.toml README.md /app/
+COPY --from=uv /uv /usr/local/bin/uv
+
+COPY pyproject.toml uv.lock README.md /app/
 COPY backend /app/backend
 
-RUN python -m pip install --upgrade pip \
-    && pip install .
+RUN uv sync --frozen --no-dev
 
 EXPOSE 8000
 
-CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uv", "run", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]

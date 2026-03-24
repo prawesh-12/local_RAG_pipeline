@@ -112,6 +112,7 @@ export function DashboardShell() {
     try {
       const payload = new FormData();
       payload.append("file", uploadFile);
+      payload.append("session_id", selectedSession.id);
 
       await api.post(`/sessions/${selectedSession.id}/documents/upload`, payload, {
         headers: {
