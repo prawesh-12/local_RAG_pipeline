@@ -1,6 +1,6 @@
 # RAG Pipeline Project
 
-Simple full-stack **RAG (Retrieval-Augmented Generation)** application.
+Full-stack **RAG (Retrieval-Augmented Generation)** application.
 
 ## Project Type
 
@@ -68,3 +68,7 @@ docker compose down
 - `frontend` (Next.js)
 - `backend` (FastAPI + RAG pipeline)
 - `ollama` (LLM server)
+
+## Note:
+- Lot's of works are still pending. Due to Hardware incompatibility, I had to stop this project.
+- Currently the project runs properly.
